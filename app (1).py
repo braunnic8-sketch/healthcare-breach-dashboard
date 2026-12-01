@@ -24,18 +24,19 @@ st.markdown(
 )
 
 st.write(
-    "This dashboard compares reported healthcare breaches across "
+    "This dashboard uses the cleaned Clean_Data records in state_analysis.xlsx to compare reported healthcare breaches across "
     "U.S. states. Use the sidebar filters to explore different "
     "submission years, breach types, and other characteristics."
 )
 
-FILENAME = "hhs_breaches.xlsx"
+FILENAME = "state_analysis.xlsx"
+WORKSHEET = "Clean_Data"
 
 
-# Load the first worksheet
+# Load the cleaned breach-level records from the shared analysis workbook.
 @st.cache_data
 def load_excel(content):
-    return pd.read_excel(BytesIO(content))
+    return pd.read_excel(BytesIO(content), sheet_name=WORKSHEET)
 
 
 uploaded = st.sidebar.file_uploader(
@@ -50,7 +51,7 @@ elif Path(FILENAME).exists():
 else:
     st.info(
         f"Add {FILENAME} to the same GitHub repository as this app, "
-        "or upload it in the sidebar."
+        "or upload it in the sidebar. The app reads the Clean_Data worksheet."
     )
     st.stop()
 
@@ -102,14 +103,10 @@ location_col = find_col(
     "Location of Breach"
 )
 
-# Cleaning step: remove exact duplicate reports (see Cleaning Log in Excel)
-name_col = find_col("Name of Covered Entity")
-dedupe_cols = [
-    c for c in [name_col, state_col, date_col, count_col, type_col] if c
-]
+# The Clean_Data worksheet has already been cleaned according to the
+# workbook's Cleaning_Log. Do not deduplicate it a second time.
 records_before = len(df)
-df = df.drop_duplicates(subset=dedupe_cols)
-duplicates_removed = records_before - len(df)
+duplicates_removed = 0
 
 work = df.copy()
 
@@ -137,22 +134,38 @@ if date_col:
         work["_year"].dropna().astype(int).unique().tolist()
     )
 
-    chosen_years = st.sidebar.multiselect(
+    year_options = ["All"] + [str(year) for year in years]
+    chosen_year = st.sidebar.selectbox(
         "Submission year",
-        years,
-        default=years
+        year_options,
+        index=0,
+        help="This filter updates every chart and the summary below."
     )
 
-    work = work[work["_year"].isin(chosen_years)]
+    if chosen_year != "All":
+        work = work[work["_year"] == int(chosen_year)]
 else:
     st.sidebar.warning(
         "No Breach Submission Date column found; "
         "year filter unavailable."
     )
 
+if type_col:
+    breach_types = sorted(work[type_col].dropna().astype(str).unique().tolist())
+    type_options = ["All"] + breach_types
+    chosen_type = st.sidebar.selectbox(
+        "Breach type",
+        type_options,
+        index=0,
+        help="This filter updates every chart and the summary below."
+    )
+    if chosen_type != "All":
+        work = work[work[type_col].astype(str) == chosen_type]
+else:
+    st.sidebar.warning("No breach type column found; breach type filter unavailable.")
+
 filter_columns = [
     (state_col, "State"),
-    (type_col, "Breach type"),
     (entity_col, "Covered entity type"),
     (associate_col, "Business associate"),
     (location_col, "Information location")
@@ -297,6 +310,75 @@ else:
         )
 
 
+# Top 10 states by breach count. This uses the same filtered `work`
+# dataframe as the map and the other visualizations.
+st.subheader("Top 10 States by Breach Count")
+st.write(
+    "States are ranked by the number of matching breach reports under "
+    "the selected submission-year and breach-type filters."
+)
+
+if state_col:
+    # Keep U.S. states and Washington, D.C.; exclude blank/territory labels.
+    state_names = {
+        "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
+        "CA": "California", "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware",
+        "DC": "District of Columbia", "FL": "Florida", "GA": "Georgia", "HI": "Hawaii",
+        "ID": "Idaho", "IL": "Illinois", "IN": "Indiana", "IA": "Iowa",
+        "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana", "ME": "Maine",
+        "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota",
+        "MS": "Mississippi", "MO": "Missouri", "MT": "Montana", "NE": "Nebraska",
+        "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico",
+        "NY": "New York", "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio",
+        "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island",
+        "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas",
+        "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
+        "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming"
+    }
+    top10 = (
+        work.assign(_state_code=work[state_col].astype("string").str.strip().str.upper())
+        .loc[lambda data: data["_state_code"].isin(state_names)]
+        .groupby("_state_code")
+        .size()
+        .sort_values(ascending=False)
+        .head(10)
+        .rename("Breach reports")
+        .rename_axis("State code")
+        .reset_index()
+    )
+    top10["State"] = top10["State code"].map(state_names)
+    top10 = top10.sort_values("Breach reports", ascending=True)
+
+    if top10.empty:
+        st.info("No U.S. state records match the selected filters.")
+    else:
+        top10_chart = px.bar(
+            top10,
+            x="Breach reports",
+            y="State",
+            orientation="h",
+            text="Breach reports",
+            title="Top 10 states by reported healthcare breaches",
+            labels={"Breach reports": "Number of breach reports", "State": "State"}
+        )
+        top10_chart.update_traces(textposition="outside", cliponaxis=False)
+        top10_chart.update_layout(
+            height=480,
+            margin=dict(l=10, r=35, t=55, b=10),
+            yaxis_title=None
+        )
+        st.plotly_chart(
+            top10_chart,
+            use_container_width=True,
+            key="top10_state_breach_counts"
+        )
+        st.caption(
+            "Counts represent reports in the selected dataset, not breach probability "
+            "or risk adjusted for state population or number of healthcare organizations."
+        )
+else:
+    st.info("A State column is required for the top 10 chart.")
+
 # Existing category comparison
 st.subheader("Visualization 1: Compare categories")
 
@@ -439,6 +521,35 @@ if state_col and count_col:
     )
 else:
     st.info("State and Individuals Affected columns are needed here.")
+# Data-supported finding and recommendation (based on the full Clean_Data worksheet).
+st.subheader("Finding and recommendation")
+if state_col and type_col:
+    overall_state_counts = (
+        df[state_col].astype("string").str.strip().str.upper()
+        .loc[lambda values: values.isin(state_names)]
+        .value_counts()
+    )
+    if not overall_state_counts.empty:
+        first_code = overall_state_counts.index[0]
+        first_count = int(overall_state_counts.iloc[0])
+        second_code = overall_state_counts.index[1] if len(overall_state_counts) > 1 else None
+        second_count = int(overall_state_counts.iloc[1]) if len(overall_state_counts) > 1 else 0
+        first_name = state_names[first_code]
+        second_name = state_names.get(second_code, second_code) if second_code else ""
+        st.markdown(
+            f"**Finding:** In the full cleaned dataset, {first_name} had "
+            f"{first_count:,} reported breaches, the highest state count. "
+            + (f"{second_name} followed with {second_count:,}; the difference was "
+               f"{first_count - second_count:,} reports." if second_code else "")
+        )
+        st.markdown(
+            "**Recommendation:** Healthcare organizations in states with higher "
+            "reported counts should prioritize risk assessments, phishing-resistant "
+            "multi-factor authentication, timely patching, tested backups, and "
+            "continuous monitoring. Use organization-level risk assessments as well; "
+            "state report counts alone do not establish an individual organization's risk."
+        )
+
 # Records and download
 st.subheader("Explore records")
 
