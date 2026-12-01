@@ -102,6 +102,15 @@ location_col = find_col(
     "Location of Breach"
 )
 
+# Cleaning step: remove exact duplicate reports (see Cleaning Log in Excel)
+name_col = find_col("Name of Covered Entity")
+dedupe_cols = [
+    c for c in [name_col, state_col, date_col, count_col, type_col] if c
+]
+records_before = len(df)
+df = df.drop_duplicates(subset=dedupe_cols)
+duplicates_removed = records_before - len(df)
+
 work = df.copy()
 
 if date_col:
@@ -187,7 +196,11 @@ b.metric(
     if count_col else "Not available"
 )
 
-c.metric("Total records in workbook", f"{len(df):,}")
+c.metric(
+    "Total records (after removing duplicates)",
+    f"{len(df):,}",
+    help=f"{duplicates_removed:,} exact duplicate rows removed"
+)
 
 st.caption(
     "Individuals affected is a sum across reports, not necessarily "
@@ -373,7 +386,59 @@ else:
         "An Individuals Affected column is needed for this chart."
     )
 
+# Varun's section: state summary and third finding
+st.subheader("State summary: breach counts vs. individuals affected")
 
+if state_col and count_col:
+    summary = (
+        work.assign(State=work[state_col].fillna("Unknown/Territory"))
+        .groupby("State")
+        .agg(
+            Reports=("State", "size"),
+            Total_individuals=("_affected", "sum"),
+            Median_individuals=("_affected", "median"),
+            Largest_breach=("_affected", "max"),
+        )
+        .reset_index()
+    )
+    summary["Largest breach share of state total"] = (
+        summary["Largest_breach"] / summary["Total_individuals"]
+    )
+    summary = summary.sort_values("Reports", ascending=False)
+
+    st.dataframe(
+        summary.style.format({
+            "Total_individuals": "{:,.0f}",
+            "Median_individuals": "{:,.0f}",
+            "Largest_breach": "{:,.0f}",
+            "Largest breach share of state total": "{:.1%}",
+        }),
+        use_container_width=True
+    )
+
+    st.plotly_chart(
+        px.scatter(
+            summary,
+            x="Reports",
+            y="Total_individuals",
+            hover_name="State",
+            log_y=True,
+            title="Reports vs. total individuals affected by state",
+            labels={
+                "Reports": "Breach reports",
+                "Total_individuals": "Total individuals affected (log scale)",
+            },
+        ),
+        use_container_width=True,
+        key="varun_state_scatter"
+    )
+
+    st.caption(
+        "States far above the trend (such as Minnesota) are usually "
+        "driven by one very large breach, not many reports."
+    )
+else:
+    st.info("State and Individuals Affected columns are needed here.")
 # Records and download
 st.subheader("Explore records")
 
