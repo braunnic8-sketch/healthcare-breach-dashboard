@@ -310,6 +310,73 @@ else:
         )
 
 
+
+# Shariff's section: individuals affected by state
+st.subheader("Top 10 States by Total Reported Individuals Affected")
+
+if state_col and count_col:
+    affected_states = work[state_col].astype("string").str.strip().str.upper()
+
+    affected_rows = work.assign(_rank_state=affected_states)
+    affected_rows = affected_rows[
+        affected_rows["_rank_state"].isin(usa_codes)
+        & affected_rows["_affected"].notna()
+    ]
+
+    top_affected = (
+        affected_rows.groupby("_rank_state", as_index=False)["_affected"]
+        .sum()
+        .rename(columns={
+            "_rank_state": "State",
+            "_affected": "Reported individuals affected"
+        })
+        .sort_values(
+            ["Reported individuals affected", "State"],
+            ascending=[False, True]
+        )
+        .head(10)
+    )
+
+    if top_affected.empty:
+        st.info("No matching reports for the selected filters.")
+    else:
+        affected_chart = px.bar(
+            top_affected,
+            x="Reported individuals affected",
+            y="State",
+            orientation="h",
+            color_discrete_sequence=["#3978B5"]
+        )
+
+        affected_chart.update_layout(
+            yaxis=dict(
+                categoryorder="array",
+                categoryarray=top_affected["State"].tolist(),
+                autorange="reversed"
+            ),
+            xaxis=dict(tickformat=",.0f"),
+            height=460
+        )
+
+        affected_chart.update_traces(
+            hovertemplate="%{y}: %{x:,.0f}<extra></extra>"
+        )
+
+        st.plotly_chart(
+            affected_chart,
+            use_container_width=True,
+            key="shariff_top_affected"
+        )
+
+        st.caption(
+            "Totals follow the selected filters and cover the 50 states "
+            "and Washington, D.C. Totals are sums across reports, "
+            "not necessarily unique people or state residents."
+        )
+else:
+    st.info("State and Individuals Affected columns are required.")
+
+
 # Top 10 states by breach count. This uses the same filtered `work`
 # dataframe as the map and the other visualizations.
 st.subheader("Top 10 States by Breach Count")
