@@ -6,17 +6,46 @@ import plotly.express as px
 import streamlit as st
 
 
-# Project introduction
+# =====================================================================
+# Page setup and introduction
+# =====================================================================
 st.set_page_config(
     page_title="Healthcare Breaches by State",
     layout="wide"
 )
 
-st.title("Geographic Patterns in Healthcare Data Breaches")
+FILENAME = "state_analysis.xlsx"
+WORKSHEET = "Clean_Data"
 
-st.caption(
-    "Cyber Risk Management | Public HHS OCR breach reports"
-)
+STATE_NAMES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
+    "CA": "California", "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware",
+    "DC": "District of Columbia", "FL": "Florida", "GA": "Georgia", "HI": "Hawaii",
+    "ID": "Idaho", "IL": "Illinois", "IN": "Indiana", "IA": "Iowa",
+    "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana", "ME": "Maine",
+    "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota",
+    "MS": "Mississippi", "MO": "Missouri", "MT": "Montana", "NE": "Nebraska",
+    "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico",
+    "NY": "New York", "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio",
+    "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island",
+    "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas",
+    "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
+    "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming",
+}
+USA_CODES = list(STATE_NAMES)
+
+
+def ordinal(n):
+    n = int(n)
+    if 10 <= n % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+st.title("Geographic Patterns in Healthcare Data Breaches")
+st.caption("Cyber Risk Management | Public HHS OCR breach reports")
 
 st.markdown(
     "**Research question:** How do reported healthcare breach "
@@ -24,16 +53,28 @@ st.markdown(
 )
 
 st.write(
-    "This dashboard uses the cleaned Clean_Data records in state_analysis.xlsx to compare reported healthcare breaches across "
+    "This dashboard uses the cleaned Clean_Data records in "
+    "state_analysis.xlsx to compare reported healthcare breaches across "
     "U.S. states. Use the sidebar filters to explore different "
     "submission years, breach types, and other characteristics."
 )
 
-FILENAME = "state_analysis.xlsx"
-WORKSHEET = "Clean_Data"
+st.markdown(
+    "**How this page is organized**\n\n"
+    "1. Key findings at a glance\n"
+    "2. Finding 1 – Where breaches are reported (map and top 10 by count)\n"
+    "3. Finding 2 – How many individuals are affected (top 10 by individuals)\n"
+    "4. Finding 3 – Counts versus scale (state summary table and scatter plot)\n"
+    "5. Supporting context – breach categories, trend over time, breach size\n"
+    "6. Risk management recommendations\n"
+    "7. Limitations – read before citing any number on this page\n"
+    "8. Explore and download the records"
+)
 
 
-# Load the cleaned breach-level records from the shared analysis workbook.
+# =====================================================================
+# Load data
+# =====================================================================
 @st.cache_data
 def load_excel(content):
     return pd.read_excel(BytesIO(content), sheet_name=WORKSHEET)
@@ -71,91 +112,93 @@ if df.empty or df.columns.duplicated().any():
     st.stop()
 
 
-# Identify the source columns
 def find_col(*names):
     normalized = {
         "".join(c.lower().split()).replace("_", ""): c
         for c in df.columns
     }
-
     for name in names:
         key = "".join(name.lower().split()).replace("_", "")
         if key in normalized:
             return normalized[key]
-
     return None
 
 
 date_col = find_col("Breach Submission Date", "Submission Date")
 state_col = find_col("State")
 type_col = find_col("Type of Breach", "Breach Type")
-count_col = find_col(
-    "Individuals Affected",
-    "Number of Individuals Affected"
-)
+count_col = find_col("Individuals Affected", "Number of Individuals Affected")
 entity_col = find_col("Covered Entity Type", "Entity Type")
-associate_col = find_col(
-    "Business Associate Present",
-    "Business Associate Involved"
-)
-location_col = find_col(
-    "Location of Breached Information",
-    "Location of Breach"
-)
+associate_col = find_col("Business Associate Present", "Business Associate Involved")
+location_col = find_col("Location of Breached Information", "Location of Breach")
+name_col = find_col("Name of Covered Entity", "Covered Entity Name")
 
-# The Clean_Data worksheet has already been cleaned according to the
-# workbook's Cleaning_Log. Do not deduplicate it a second time.
-records_before = len(df)
-duplicates_removed = 0
-
+# Clean_Data was already cleaned according to the workbook's Cleaning_Log,
+# so it is not deduplicated a second time here.
 work = df.copy()
+full = df.copy()  # unfiltered copy used for the written findings
 
-if date_col:
-    work["_date"] = pd.to_datetime(
-        work[date_col],
-        errors="coerce"
-    )
-    work["_year"] = work["_date"].dt.year
+for frame in (work, full):
+    if date_col:
+        frame["_date"] = pd.to_datetime(frame[date_col], errors="coerce")
+        frame["_year"] = frame["_date"].dt.year
+    if count_col:
+        frame["_affected"] = pd.to_numeric(
+            frame[count_col].astype(str).str.replace(",", "", regex=False),
+            errors="coerce"
+        )
+    if state_col:
+        frame["_state"] = frame[state_col].astype("string").str.strip().str.upper()
 
-if count_col:
-    work["_affected"] = pd.to_numeric(
-        work[count_col]
-        .astype(str)
-        .str.replace(",", "", regex=False),
-        errors="coerce"
-    )
+# Partial-year detection: the latest submission date tells us whether the
+# final calendar year in the data is complete.
+latest_date = None
+partial_year = None
+if date_col and full["_date"].notna().any():
+    latest_date = full["_date"].max()
+    if latest_date < pd.Timestamp(year=latest_date.year, month=12, day=31):
+        partial_year = int(latest_date.year)
+    first_date = full["_date"].min()
 
 
-# Interactive filters
+# =====================================================================
+# Sidebar filters
+# =====================================================================
 st.sidebar.header("Interactive filters")
 
 if date_col:
-    years = sorted(
-        work["_year"].dropna().astype(int).unique().tolist()
-    )
+    if partial_year:
+        exclude_partial = st.sidebar.checkbox(
+            f"Exclude partial-year {partial_year}",
+            value=False,
+            help=(
+                f"Data for {partial_year} end on "
+                f"{latest_date:%B %d, %Y}. Tick this box to compare only "
+                "complete calendar years."
+            )
+        )
+        if exclude_partial:
+            work = work[work["_year"] != partial_year]
 
-    year_options = ["All"] + [str(year) for year in years]
+    years = sorted(work["_year"].dropna().astype(int).unique().tolist())
     chosen_year = st.sidebar.selectbox(
         "Submission year",
-        year_options,
+        ["All"] + [str(y) for y in years],
         index=0,
         help="This filter updates every chart and the summary below."
     )
-
     if chosen_year != "All":
         work = work[work["_year"] == int(chosen_year)]
 else:
     st.sidebar.warning(
-        "No Breach Submission Date column found; "
-        "year filter unavailable."
+        "No Breach Submission Date column found; year filter unavailable."
     )
 
 if type_col:
     breach_types = sorted(work[type_col].dropna().astype(str).unique().tolist())
-    type_options = ["All"] + breach_types
     chosen_type = st.sidebar.selectbox(
         "Breach type",
-        type_options,
+        ["All"] + breach_types,
         index=0,
         help="This filter updates every chart and the summary below."
     )
@@ -164,26 +207,18 @@ if type_col:
 else:
     st.sidebar.warning("No breach type column found; breach type filter unavailable.")
 
-filter_columns = [
+for column, label in [
     (state_col, "State"),
     (entity_col, "Covered entity type"),
     (associate_col, "Business associate"),
-    (location_col, "Information location")
-]
-
-for column, label in filter_columns:
+    (location_col, "Information location"),
+]:
     if column:
-        options = sorted(
-            work[column].dropna().astype(str).unique().tolist()
-        )
-
+        options = sorted(work[column].dropna().astype(str).unique().tolist())
         if len(options) <= 150:
             selected = st.sidebar.multiselect(label, options)
-
             if selected:
-                work = work[
-                    work[column].astype(str).isin(selected)
-                ]
+                work = work[work[column].astype(str).isin(selected)]
 
 if count_col:
     minimum = st.sidebar.number_input(
@@ -192,32 +227,130 @@ if count_col:
         value=0,
         step=500
     )
-
     work = work[work["_affected"].ge(minimum)]
 
 
-# Summary
-st.subheader("Summary")
+# =====================================================================
+# Pre-compute the full-dataset statistics used in the written findings
+# =====================================================================
+ready = all([state_col, count_col, type_col, date_col])
 
-a, b, c = st.columns(3)
+if ready:
+    in_states = full[full["_state"].isin(STATE_NAMES)]
 
+    full_summary = (
+        in_states.groupby("_state")
+        .agg(
+            Reports=("_state", "size"),
+            Total=("_affected", "sum"),
+            Largest=("_affected", "max"),
+        )
+        .reset_index()
+        .rename(columns={"_state": "State"})
+    )
+    full_summary["RankReports"] = (
+        full_summary["Reports"].rank(method="min", ascending=False).astype(int)
+    )
+    full_summary["RankIndividuals"] = (
+        full_summary["Total"].rank(method="min", ascending=False).astype(int)
+    )
+    full_summary["RankGap"] = (
+        full_summary["RankReports"] - full_summary["RankIndividuals"]
+    )
+    full_summary["LargestShare"] = full_summary["Largest"] / full_summary["Total"]
+
+    total_reports = len(in_states)
+    total_individuals = full["_affected"].sum()
+    median_individuals = full["_affected"].median()
+    top3_breach_share = full["_affected"].nlargest(3).sum() / total_individuals
+
+    by_reports = full_summary.sort_values("Reports", ascending=False).reset_index(drop=True)
+    by_people = full_summary.sort_values("Total", ascending=False).reset_index(drop=True)
+    by_gap = full_summary.sort_values("RankGap", ascending=False).head(3)
+
+    top3_report_share = by_reports["Reports"].head(3).sum() / total_reports
+
+    type_share = full[type_col].value_counts(normalize=True)
+    top_type = type_share.index[0]
+    top_type_share = type_share.iloc[0]
+
+    ba_share = None
+    if associate_col:
+        ba_share = (
+            full[associate_col].astype(str).str.strip().str.lower().eq("yes").mean()
+        )
+
+    def sname(code):
+        return STATE_NAMES.get(code, code)
+
+
+# =====================================================================
+# 1. Key findings at a glance
+# =====================================================================
+st.header("1. Key findings at a glance")
+st.caption(
+    "Written findings describe the full cleaned dataset "
+    "(all years, all states). They do not change with the sidebar filters."
+)
+
+if ready:
+    f1 = (
+        f"**Finding 1 – Reports are concentrated in a few large states.** "
+        f"{sname(by_reports.State[0])} had the most reported breaches "
+        f"({by_reports.Reports[0]:,}; {by_reports.Reports[0] / total_reports:.1%} of all reports), "
+        f"followed by {sname(by_reports.State[1])} ({by_reports.Reports[1]:,}) and "
+        f"{sname(by_reports.State[2])} ({by_reports.Reports[2]:,}). "
+        f"Together the top three states account for {top3_report_share:.0%} of reports."
+    )
+    f2 = (
+        f"**Finding 2 – The states with the most reports are not the states with the most "
+        f"individuals affected.** {sname(by_people.State[0])} ranks 1st by individuals affected "
+        f"({by_people.Total[0]:,.0f} summed across reports) but "
+        f"{ordinal(by_people.RankReports[0])} by number of reports. "
+        f"{sname(by_people.State[1])} ({by_people.Total[1]:,.0f}) and "
+        f"{sname(by_people.State[2])} ({by_people.Total[2]:,.0f}) follow."
+    )
+    gap_text = "; ".join(
+        f"{sname(r.State)} ({ordinal(r.RankReports)} by reports, {ordinal(r.RankIndividuals)} "
+        f"by individuals, largest single report = {r.LargestShare:.0%} of its total)"
+        for r in by_gap.itertuples()
+    )
+    f3 = (
+        f"**Finding 3 – A handful of very large breaches drive state totals.** "
+        f"The typical report is small (median {median_individuals:,.0f} individuals), yet the three "
+        f"largest reports alone make up {top3_breach_share:.0%} of all individuals affected. "
+        f"The biggest gaps between report rank and individuals rank: {gap_text}."
+    )
+    st.markdown(f1)
+    st.markdown(f2)
+    st.markdown(f3)
+else:
+    st.info("State, date, breach type, and individuals-affected columns are needed for the written findings.")
+
+
+# =====================================================================
+# Summary for the current filter selection
+# =====================================================================
+st.subheader("Summary of the current filter selection")
+
+a, b, c, d = st.columns(4)
 a.metric("Matching breach reports", f"{len(work):,}")
-
 b.metric(
     "Individuals affected (sum of reports)",
-    f"{work['_affected'].sum():,.0f}"
-    if count_col else "Not available"
+    f"{work['_affected'].sum():,.0f}" if count_col else "Not available"
 )
-
 c.metric(
-    "Total records (after removing duplicates)",
+    "Total records in cleaned dataset",
     f"{len(df):,}",
-    help=f"{duplicates_removed:,} exact duplicate rows removed"
+    help="Exact duplicates were already removed during cleaning (see the workbook's Cleaning_Log)."
 )
+if latest_date is not None:
+    d.metric("Latest submission in data", f"{latest_date:%b %d, %Y}")
 
 st.caption(
     "Individuals affected is a sum across reports, not necessarily "
-    "unique people. Report counts do not measure breach probability."
+    "unique people. Report counts do not measure breach probability. "
+    "See Limitations (section 7)."
 )
 
 if work.empty:
@@ -228,9 +361,14 @@ if work.empty:
     st.stop()
 
 
-# Nicholas's section: U.S. state map
-st.subheader("U.S. map of reported healthcare breaches")
+# =====================================================================
+# 2. Finding 1 – Where breaches are reported
+# =====================================================================
+st.header("2. Finding 1 – Where breaches are reported")
+if ready:
+    st.markdown(f1)
 
+st.subheader("U.S. map of reported healthcare breaches")
 st.write(
     "The map shows the number of breach reports associated with "
     "each state under the selected filters. Hover over a state "
@@ -240,21 +378,7 @@ st.write(
 if state_col is None:
     st.warning("A State column is required to display the map.")
 else:
-    usa_codes = (
-        "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS "
-        "KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC "
-        "ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY"
-    ).split()
-
-    map_states = (
-        work[state_col]
-        .astype("string")
-        .str.strip()
-        .str.upper()
-    )
-
-    mapped_states = map_states[map_states.isin(usa_codes)]
-
+    mapped_states = work["_state"][work["_state"].isin(USA_CODES)]
     state_counts = (
         mapped_states.value_counts()
         .rename_axis("State")
@@ -262,9 +386,7 @@ else:
     )
 
     if state_counts.empty:
-        st.info(
-            "No reports with mapped state codes match the filters."
-        )
+        st.info("No reports with mapped state codes match the filters.")
     else:
         state_map = px.choropleth(
             state_counts,
@@ -275,25 +397,11 @@ else:
             color_continuous_scale="Blues",
             labels={"Breach reports": "Reports"}
         )
-
-        state_map.update_layout(
-            height=500,
-            margin=dict(l=0, r=0, t=20, b=0)
-        )
-
+        state_map.update_layout(height=500, margin=dict(l=0, r=0, t=20, b=0))
         state_map.update_traces(
-            hovertemplate=(
-                "<b>%{location}</b><br>"
-                "Reported breaches: %{z:,.0f}<extra></extra>"
-            )
+            hovertemplate="<b>%{location}</b><br>Reported breaches: %{z:,.0f}<extra></extra>"
         )
-
-        st.plotly_chart(
-            state_map,
-            use_container_width=True,
-            key="nicholas_state_map"
-        )
-
+        st.plotly_chart(state_map, use_container_width=True, key="state_map")
         st.caption(
             "Darker colors indicate more matching breach reports. "
             "Counts are not adjusted for state population or the "
@@ -301,7 +409,6 @@ else:
         )
 
     omitted = len(work) - len(mapped_states)
-
     if omitted:
         st.caption(
             f"The map excludes {omitted:,} selected reports with "
@@ -309,103 +416,16 @@ else:
             "and Washington, D.C."
         )
 
-
-
-# Shariff's section: individuals affected by state
-st.subheader("Top 10 States by Total Reported Individuals Affected")
-
-if state_col and count_col:
-    affected_states = work[state_col].astype("string").str.strip().str.upper()
-
-    affected_rows = work.assign(_rank_state=affected_states)
-    affected_rows = affected_rows[
-        affected_rows["_rank_state"].isin(usa_codes)
-        & affected_rows["_affected"].notna()
-    ]
-
-    top_affected = (
-        affected_rows.groupby("_rank_state", as_index=False)["_affected"]
-        .sum()
-        .rename(columns={
-            "_rank_state": "State",
-            "_affected": "Reported individuals affected"
-        })
-        .sort_values(
-            ["Reported individuals affected", "State"],
-            ascending=[False, True]
-        )
-        .head(10)
-    )
-
-    if top_affected.empty:
-        st.info("No matching reports for the selected filters.")
-    else:
-        affected_chart = px.bar(
-            top_affected,
-            x="Reported individuals affected",
-            y="State",
-            orientation="h",
-            color_discrete_sequence=["#3978B5"]
-        )
-
-        affected_chart.update_layout(
-            yaxis=dict(
-                categoryorder="array",
-                categoryarray=top_affected["State"].tolist(),
-                autorange="reversed"
-            ),
-            xaxis=dict(tickformat=",.0f"),
-            height=460
-        )
-
-        affected_chart.update_traces(
-            hovertemplate="%{y}: %{x:,.0f}<extra></extra>"
-        )
-
-        st.plotly_chart(
-            affected_chart,
-            use_container_width=True,
-            key="shariff_top_affected"
-        )
-
-        st.caption(
-            "Totals follow the selected filters and cover the 50 states "
-            "and Washington, D.C. Totals are sums across reports, "
-            "not necessarily unique people or state residents."
-        )
-else:
-    st.info("State and Individuals Affected columns are required.")
-
-
-# Top 10 states by breach count. This uses the same filtered `work`
-# dataframe as the map and the other visualizations.
-st.subheader("Top 10 States by Breach Count")
+st.subheader("Top 10 states by breach count")
 st.write(
     "States are ranked by the number of matching breach reports under "
-    "the selected submission-year and breach-type filters."
+    "the selected filters."
 )
 
 if state_col:
-    # Keep U.S. states and Washington, D.C.; exclude blank/territory labels.
-    state_names = {
-        "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
-        "CA": "California", "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware",
-        "DC": "District of Columbia", "FL": "Florida", "GA": "Georgia", "HI": "Hawaii",
-        "ID": "Idaho", "IL": "Illinois", "IN": "Indiana", "IA": "Iowa",
-        "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana", "ME": "Maine",
-        "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota",
-        "MS": "Mississippi", "MO": "Missouri", "MT": "Montana", "NE": "Nebraska",
-        "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico",
-        "NY": "New York", "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio",
-        "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island",
-        "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas",
-        "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
-        "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming"
-    }
     top10 = (
-        work.assign(_state_code=work[state_col].astype("string").str.strip().str.upper())
-        .loc[lambda data: data["_state_code"].isin(state_names)]
-        .groupby("_state_code")
+        work[work["_state"].isin(STATE_NAMES)]
+        .groupby("_state")
         .size()
         .sort_values(ascending=False)
         .head(10)
@@ -413,7 +433,7 @@ if state_col:
         .rename_axis("State code")
         .reset_index()
     )
-    top10["State"] = top10["State code"].map(state_names)
+    top10["State"] = top10["State code"].map(STATE_NAMES)
     top10 = top10.sort_values("Breach reports", ascending=True)
 
     if top10.empty:
@@ -434,11 +454,7 @@ if state_col:
             margin=dict(l=10, r=35, t=55, b=10),
             yaxis_title=None
         )
-        st.plotly_chart(
-            top10_chart,
-            use_container_width=True,
-            key="top10_state_breach_counts"
-        )
+        st.plotly_chart(top10_chart, use_container_width=True, key="top10_state_counts")
         st.caption(
             "Counts represent reports in the selected dataset, not breach probability "
             "or risk adjusted for state population or number of healthcare organizations."
@@ -446,96 +462,64 @@ if state_col:
 else:
     st.info("A State column is required for the top 10 chart.")
 
-# Existing category comparison
-st.subheader("Visualization 1: Compare categories")
 
-category_options = [
-    x for x in [
-        type_col,
-        state_col,
-        entity_col,
-        associate_col,
-        location_col
-    ] if x
-]
+# =====================================================================
+# 3. Finding 2 – How many individuals are affected
+# =====================================================================
+st.header("3. Finding 2 – How many individuals are affected")
+if ready:
+    st.markdown(f2)
 
-if category_options:
-    category = st.selectbox(
-        "Group breach reports by",
-        category_options
+st.subheader("Top 10 states by total reported individuals affected")
+
+if state_col and count_col:
+    affected_rows = work[work["_state"].isin(USA_CODES) & work["_affected"].notna()]
+
+    top_affected = (
+        affected_rows.groupby("_state", as_index=False)["_affected"]
+        .sum()
+        .rename(columns={"_state": "State", "_affected": "Reported individuals affected"})
+        .sort_values(["Reported individuals affected", "State"], ascending=[False, True])
+        .head(10)
     )
 
-    counts = (
-        work[category]
-        .fillna("Not reported")
-        .astype(str)
-        .value_counts()
-        .head(20)
-        .rename_axis("Category")
-        .reset_index(name="Reports")
-    )
-
-    st.plotly_chart(
-        px.bar(
-            counts,
-            x="Category",
-            y="Reports",
-            title="Number of reported breaches"
-        ),
-        use_container_width=True
-    )
+    if top_affected.empty:
+        st.info("No matching reports for the selected filters.")
+    else:
+        affected_chart = px.bar(
+            top_affected,
+            x="Reported individuals affected",
+            y="State",
+            orientation="h",
+            color_discrete_sequence=["#3978B5"]
+        )
+        affected_chart.update_layout(
+            yaxis=dict(
+                categoryorder="array",
+                categoryarray=top_affected["State"].tolist(),
+                autorange="reversed"
+            ),
+            xaxis=dict(tickformat=",.0f"),
+            height=460
+        )
+        affected_chart.update_traces(hovertemplate="%{y}: %{x:,.0f}<extra></extra>")
+        st.plotly_chart(affected_chart, use_container_width=True, key="top_affected")
+        st.caption(
+            "Totals follow the selected filters and cover the 50 states "
+            "and Washington, D.C. Totals are sums across reports, "
+            "not necessarily unique people or state residents."
+        )
 else:
-    st.info("No recognized categorical columns available.")
+    st.info("State and Individuals Affected columns are required.")
 
 
-# Existing annual trend
-st.subheader("Visualization 2: Trend by submission year")
+# =====================================================================
+# 4. Finding 3 – Counts versus scale
+# =====================================================================
+st.header("4. Finding 3 – Counts versus scale")
+if ready:
+    st.markdown(f3)
 
-if date_col:
-    trend = (
-        work.groupby("_year")
-        .size()
-        .reset_index(name="Reports")
-        .sort_values("_year")
-    )
-
-    st.plotly_chart(
-        px.line(
-            trend,
-            x="_year",
-            y="Reports",
-            markers=True,
-            title="Breach reports by submission year",
-            labels={"_year": "Year"}
-        ),
-        use_container_width=True
-    )
-else:
-    st.info("A submission date column is needed for this chart.")
-
-
-# Existing breach-size distribution
-st.subheader("Visualization 3: Scale of reported breaches")
-
-if count_col:
-    valid = work[work["_affected"].notna()]
-
-    st.plotly_chart(
-        px.histogram(
-            valid,
-            x="_affected",
-            nbins=30,
-            title="Distribution of individuals affected",
-            labels={"_affected": "Individuals affected"}
-        ),
-        use_container_width=True
-    )
-else:
-    st.info(
-        "An Individuals Affected column is needed for this chart."
-    )
-
-# Varun's section: state summary and third finding
 st.subheader("State summary: breach counts vs. individuals affected")
 
 if state_col and count_col:
@@ -579,71 +563,301 @@ if state_col and count_col:
             },
         ),
         use_container_width=True,
-        key="varun_state_scatter"
+        key="state_scatter"
     )
-
     st.caption(
         "States far above the trend (such as Minnesota) are usually "
         "driven by one very large breach, not many reports."
     )
 else:
     st.info("State and Individuals Affected columns are needed here.")
-# Data-supported finding and recommendation (based on the full Clean_Data worksheet).
-st.subheader("Finding and recommendation")
-if state_col and type_col:
-    overall_state_counts = (
-        df[state_col].astype("string").str.strip().str.upper()
-        .loc[lambda values: values.isin(state_names)]
+
+
+# =====================================================================
+# 5. Supporting context
+# =====================================================================
+st.header("5. Supporting context")
+
+st.subheader("Breach reports by category")
+
+category_options = [
+    x for x in [type_col, state_col, entity_col, associate_col, location_col] if x
+]
+
+if category_options:
+    category = st.selectbox("Group breach reports by", category_options)
+    counts = (
+        work[category]
+        .fillna("Not reported")
+        .astype(str)
         .value_counts()
+        .head(20)
+        .rename_axis("Category")
+        .reset_index(name="Reports")
     )
-    if not overall_state_counts.empty:
-        first_code = overall_state_counts.index[0]
-        first_count = int(overall_state_counts.iloc[0])
-        second_code = overall_state_counts.index[1] if len(overall_state_counts) > 1 else None
-        second_count = int(overall_state_counts.iloc[1]) if len(overall_state_counts) > 1 else 0
-        first_name = state_names[first_code]
-        second_name = state_names.get(second_code, second_code) if second_code else ""
-        st.markdown(
-            f"**Finding:** In the full cleaned dataset, {first_name} had "
-            f"{first_count:,} reported breaches, the highest state count. "
-            + (f"{second_name} followed with {second_count:,}; the difference was "
-               f"{first_count - second_count:,} reports." if second_code else "")
+    st.plotly_chart(
+        px.bar(counts, x="Category", y="Reports", title="Number of reported breaches"),
+        use_container_width=True
+    )
+    if ready:
+        st.caption(
+            f"In the full dataset, {top_type} accounts for {top_type_share:.0%} of reports."
         )
-        st.markdown(
-            "**Recommendation:** Healthcare organizations in states with higher "
-            "reported counts should prioritize risk assessments, phishing-resistant "
-            "multi-factor authentication, timely patching, tested backups, and "
-            "continuous monitoring. Use organization-level risk assessments as well; "
-            "state report counts alone do not establish an individual organization's risk."
+else:
+    st.info("No recognized categorical columns available.")
+
+st.subheader("Trend by submission year")
+
+if date_col:
+    trend = (
+        work.groupby("_year").size().reset_index(name="Reports").sort_values("_year")
+    )
+    trend_fig = px.line(
+        trend,
+        x="_year",
+        y="Reports",
+        markers=True,
+        title="Breach reports by submission year",
+        labels={"_year": "Year"}
+    )
+    trend_fig.update_xaxes(dtick=1)
+
+    if partial_year and partial_year in trend["_year"].values:
+        point = trend[trend["_year"] == partial_year].iloc[0]
+        trend_fig.add_scatter(
+            x=[point["_year"]],
+            y=[point["Reports"]],
+            mode="markers",
+            marker=dict(size=13, color="#D9534F", symbol="diamond"),
+            name=f"{partial_year} (partial year)",
+            hovertemplate=(
+                f"{partial_year} (partial year, through {latest_date:%b %d})"
+                "<br>Reports: %{y:,.0f}<extra></extra>"
+            )
+        )
+        trend_fig.add_annotation(
+            x=point["_year"],
+            y=point["Reports"],
+            text=f"Partial year<br>(through {latest_date:%b %d})",
+            showarrow=True,
+            arrowhead=2,
+            ax=-60,
+            ay=-45
+        )
+    st.plotly_chart(trend_fig, use_container_width=True, key="trend")
+    if partial_year:
+        st.caption(
+            f"{partial_year} includes only reports submitted through "
+            f"{latest_date:%B %d, %Y}, so it should not be compared directly "
+            "with full calendar years."
+        )
+else:
+    st.info("A submission date column is needed for this chart.")
+
+st.subheader("Scale of reported breaches")
+
+if count_col:
+    valid = work[work["_affected"].notna()]
+    st.plotly_chart(
+        px.histogram(
+            valid,
+            x="_affected",
+            nbins=30,
+            title="Distribution of individuals affected",
+            labels={"_affected": "Individuals affected"}
+        ),
+        use_container_width=True
+    )
+    st.caption(
+        "Most reports are small and a few are enormous, so the histogram is "
+        "heavily right-skewed. Use the minimum-individuals filter to look at "
+        "the tail."
+    )
+else:
+    st.info("An Individuals Affected column is needed for this chart.")
+
+
+# =====================================================================
+# 6. Risk management recommendations
+# =====================================================================
+st.header("6. Risk management recommendations")
+
+if ready:
+    recs = [
+        "**Do not treat a state's report count as an organization's risk (Finding 1).** "
+        "Healthcare organizations in higher-count states should prioritize their own "
+        "organization-level risk assessments. State totals show where reports are "
+        "filed, not the likelihood that a given provider will be breached.",
+
+        f"**Harden against the dominant attack path (Findings 1 and 3).** "
+        f"{top_type} accounts for {top_type_share:.0%} of reports, so controls aimed at it "
+        "deserve first priority: phishing-resistant multi-factor authentication, timely "
+        "patching, tested offline backups, network segmentation, and continuous monitoring.",
+    ]
+    ba_text = (
+        f"About {ba_share:.0%} of reports involve a business associate. "
+        if ba_share is not None else ""
+    )
+    recs.append(
+        "**Manage third-party and concentration risk (Findings 2 and 3).** "
+        f"{ba_text}The largest state totals are driven by single, very large vendor or "
+        "insurer breaches. Organizations should perform vendor due diligence, require "
+        "security and breach-notification terms in business associate agreements, "
+        "and prepare contingency plans for the failure of a critical vendor."
+    )
+    recs.append(
+        "**Plan for severity as well as frequency (Findings 2 and 3).** "
+        "Because a few breaches dominate the number of individuals affected, "
+        "incident response, notification, and cyber-insurance planning should "
+        "address low-frequency, high-impact events, not just the typical small incident."
+    )
+    recs.append(
+        "**Benchmark before allocating resources by geography (Findings 1 and 2).** "
+        "Compare states using rates (for example, reports per number of healthcare "
+        "organizations or per capita) before directing spending at a state "
+        "because it ranks high in raw counts."
+    )
+    for i, rec in enumerate(recs, 1):
+        st.markdown(f"{i}. {rec}")
+else:
+    st.info("Recommendations are generated from the full dataset once the required columns are present.")
+
+
+# =====================================================================
+# 7. Limitations
+# =====================================================================
+st.header("7. Limitations")
+st.write(
+    "Read these before quoting any number on this page. They apply to the "
+    "map, the rankings, and the written findings."
+)
+
+# --- Repeated individuals
+st.subheader("Repeated individuals")
+st.markdown(
+    "- **Individuals affected is a sum across reports, not a count of unique people.** "
+    "One person whose data were exposed in several breaches is counted every time.\n"
+    "- **The same incident can appear in more than one report.** When a vendor "
+    "(business associate) is breached, the vendor and its client organizations may each "
+    "file a report covering overlapping individuals.\n"
+    "- **Duplicate handling.** Exact duplicate rows were removed during cleaning "
+    "(see the workbook's Cleaning_Log). Reports from the same entity on the same "
+    "date with different counts or breach types were kept as separate reports, so "
+    "some overlap may remain."
+)
+
+if name_col and count_col:
+    repeat = (
+        full.groupby(name_col)
+        .agg(Reports=(name_col, "size"), Total_individuals=("_affected", "sum"))
+        .query("Reports > 1")
+        .sort_values("Reports", ascending=False)
+    )
+    if not repeat.empty:
+        st.caption(
+            f"In the full dataset, {len(repeat):,} organizations filed more than one "
+            f"report, accounting for {int(repeat['Reports'].sum()):,} of "
+            f"{len(full):,} reports. Organizations with the most reports:"
+        )
+        st.dataframe(
+            repeat.head(5).style.format({"Total_individuals": "{:,.0f}"}),
+            use_container_width=True
         )
 
-# Records and download
-st.subheader("Explore records")
+# --- State size
+st.subheader("Differences in state size")
+st.markdown(
+    "- **Raw counts are not rates.** Larger states have more people, more "
+    "healthcare organizations, and therefore more opportunities to file a report. "
+    "Many of the highest-count states are also among the most populous.\n"
+    "- **Nothing here is adjusted** for population, number of providers or health plans, "
+    "or the size of the healthcare sector in each state. A small state with fewer "
+    "reports may have a higher breach rate than a large state with more.\n"
+    "- **Small states are volatile.** A single breach can change a small state's "
+    "ranking dramatically.\n"
+    "- Report counts describe reporting patterns and cannot establish the probability "
+    "that a specific organization will be breached."
+)
+
+# --- Reporting location
+st.subheader("Reporting location")
+st.markdown(
+    "- **The State field is where the reporting organization is located, not where "
+    "the affected patients live or where the breach occurred.** It is the state "
+    "recorded in the HHS report.\n"
+    "- **Large totals can be assigned to the vendor's state.** For example, "
+    "the very large Change Healthcare report is listed under Minnesota, "
+    "although the affected individuals are not limited to Minnesota. "
+    "This is why a state's individuals-affected total can far exceed its share of "
+    "reports, and it means the totals should not be read as the number of state residents harmed.\n"
+    "- **Not every report has a mappable state.** Reports with missing or non-state "
+    "locations are left out of the map and state rankings."
+)
+
+# --- Partial-year 2026
+st.subheader("Partial-year 2026 data")
+if partial_year and latest_date is not None:
+    year_start = pd.Timestamp(year=partial_year, month=1, day=1)
+    share_of_year = ((latest_date - year_start).days + 1) / 365
+    reports_partial = int((full["_year"] == partial_year).sum())
+    full_years = full[full["_year"] < partial_year].groupby("_year").size()
+    avg_full = full_years.mean() if not full_years.empty else None
+
+    detail = (
+        f"{partial_year} contains {reports_partial:,} reports submitted through "
+        f"{latest_date:%B %d, %Y}, roughly {share_of_year:.0%} of the calendar year."
+    )
+    if avg_full is not None:
+        detail += (
+            f" By comparison, complete years from {int(full_years.index.min())} to "
+            f"{int(full_years.index.max())} averaged {avg_full:,.0f} reports."
+        )
+    st.markdown(detail)
+
+st.markdown(
+    "- **2026 is not a full year.** The data run only through the snapshot "
+    "date, so 2026 totals will look lower than a complete year, and comparing "
+    "them directly with 2020–2025 understates 2026 activity.\n"
+    "- **Do not read a 2026 dip or rise as a trend.** Use the sidebar option "
+    "to exclude the partial year when comparing years, and avoid simply scaling 2026 "
+    "up to a full year, because breach reporting is not evenly spread across months.\n"
+    "- **Recent reports may still be incomplete.** HHS posts reports after a delay, and "
+    "counts for recent breaches can be revised as investigations continue, so the most "
+    "recent months are the least settled.\n"
+    "- **State rankings that include 2026 are mixed-period.** They combine six full years "
+    "with part of a seventh."
+)
+
+# --- Other
+st.subheader("Other data limitations")
+st.markdown(
+    "- **Large breaches only.** The HHS breach portal lists breaches affecting "
+    "500 or more individuals; smaller incidents are not included.\n"
+    "- **Extreme values dominate totals.** A few breaches account for a large share of "
+    "all individuals affected, so means and sums can mislead. Medians and the "
+    "minimum-individuals filter give a more typical picture.\n"
+    "- **Snapshot, not a live feed.** The data reflect the HHS current and archived "
+    "reports as of the assignment's snapshot date, and the status-based collections can "
+    "change over time.\n"
+    "- **Association, not causation.** These patterns do not show why states differ."
+)
+
+
+# =====================================================================
+# 8. Records and download
+# =====================================================================
+st.header("8. Explore and download the records")
 
 display_data = work.drop(
-    columns=[
-        column
-        for column in ["_date", "_year", "_affected"]
-        if column in work
-    ],
+    columns=[c for c in ["_date", "_year", "_affected", "_state"] if c in work],
     errors="ignore"
 )
 
-st.dataframe(
-    display_data,
-    use_container_width=True
-)
+st.dataframe(display_data, use_container_width=True)
 
 st.download_button(
     "Download filtered data (CSV)",
     data=display_data.to_csv(index=False).encode("utf-8"),
     file_name="filtered_hhs_breaches.csv",
     mime="text/csv"
-)
-
-st.info(
-    "For your final project: select the two most relevant interactive "
-    "features and three visualizations, and explain how they answer "
-    "your assigned risk management question. Do not infer causal "
-    "relationships or breach probabilities from report counts."
 )
